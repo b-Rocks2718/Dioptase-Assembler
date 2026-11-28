@@ -77,6 +77,28 @@ For `sw` and `lw`, the only offset type allowed is signed immediate. The registe
 
 Example: `swr r1, [label]` and `swr r1, [r0, label]` are usually equivalent, but the former allows for `label` to be further away than the latter.  
 
+### Multiply, Divide, and Bit Counts
+
+`mul`, `mulh`, `mulhu`, `div`, `divu`, `mod`, and `modu` are RRR instructions: `mul r1, r2, r3`.
+`mul` is the only one with an RRI form, taking a signed 12 bit immediate: `mul r1, r2, 10`.
+
+`clz`, `ctz`, and `popc` take one source register, like `not`: `clz r1, r2`.
+
+### Conditional Move and Set
+
+`cmov<cc> rA, rB` copies `rB` into `rA` when condition `cc` holds, and `set<cc> rA` writes 1 or 0 into `rA`.
+`cc` is the suffix of the matching branch mnemonic (`bz` -> `cmovz` / `setz`, `bnps` -> `cmovnps` / `setnps`), so the conditions are
+`z`, `nz`, `s`, `ns`, `c`, `nc`, `o`, `no`, `ps`, `nps`, `g`, `ge`, `l`, `le`, `a`, `ae`, `b`, and `be`.
+There is no unconditional form; use `mov`. Neither instruction accepts an immediate.
+
+Example:
+
+```
+cmp   r1, r2
+cmovl r1, r2    # r1 = max(r1, r2), signed
+setb  r3        # r3 = (r1 < r2) unsigned, from the same flags
+```
+
 ### RI Instructions
 
 Just lui for now

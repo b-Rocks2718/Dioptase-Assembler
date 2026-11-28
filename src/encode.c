@@ -45,6 +45,7 @@ enum Opcode {
   OP_FADA = 16,            // Atomics: fetch-add absolute; +1 rel reg, +2 rel imm
   OP_SWPA = 19,            // Atomics: swap absolute; +1 rel reg, +2 rel imm
   OP_ADPC = 22,            // adpc
+  OP_COND_MOVE = 23,       // Conditional Move and Set
   OP_PRIV = 31,            // Privileged Instructions
 };
 
@@ -60,6 +61,8 @@ enum AluOp {
   ALU_LSL, ALU_LSR, ALU_ASR, ALU_ROTL, ALU_ROTR, ALU_LSLC, ALU_LSRC,
   ALU_ADD, ALU_ADDC, ALU_SUB, ALU_SUBB,
   ALU_SXTB, ALU_SXTD, ALU_TNCB, ALU_TNCD,
+  ALU_MUL, ALU_MULH, ALU_MULHU, ALU_DIV, ALU_DIVU, ALU_MOD, ALU_MODU,
+  ALU_CLZ, ALU_CTZ, ALU_POPC,
 };
 enum { ALU_REG_OP_SHIFT = 5, ALU_IMM_OP_SHIFT = 12 };
 
@@ -70,6 +73,10 @@ enum BranchCond {
   COND_A, COND_AE, COND_B, COND_BE,
 };
 enum { BRANCH_REG_RA_SHIFT = 5 };
+
+// Conditional move and set (opcode 10111) keep the condition in [26:22] like
+// a branch and rA in [9:5]. Bit 10 selects set<cc> over cmov<cc>.
+enum { COND_MOVE_RA_SHIFT = 5, COND_MOVE_SET_BIT = 10 };
 
 // Privileged instruction ID, bits [16:12], and its sub-operation, [11:10].
 // Bit 11 alone is the "all" flag of ipi/eoi.
@@ -317,9 +324,11 @@ static bool parse_mem_operand(bool is_absolute, bool allow_update, struct MemOpe
 
 // ---- Instruction parsers -------------------------------------------------
 
-// ALU ops that take one source register: not, sxtb, sxtd, tncb, tncd.
+// ALU ops that take one source register: not, the sign-extend/truncate
+// group, and the bit counts.
 static bool alu_is_unary(int alu_op){
-  return alu_op == ALU_NOT || alu_op >= ALU_SXTB;
+  return alu_op == ALU_NOT || (ALU_SXTB <= alu_op && alu_op <= ALU_TNCD) ||
+         alu_op >= ALU_CLZ;
 }
 
 // Parse the final ALU operand (rC or an immediate) and encode the instruction
@@ -347,14 +356,16 @@ static int encode_alu_operation(int alu_op, int ra, int rb, bool* success){
     encoding = encode_bitwise_immediate(imm, success);
   } else if (alu_op <= ALU_LSRC){
     encoding = encode_shift_immediate(imm, success);
-  } else if (alu_op <= ALU_SXTB){
-    // ISA.md lists immediate forms only for add/addc/sub/subb, but the
-    // assembler has always also accepted "sxtb rA, imm" here (op 18 with an
-    // arithmetic immediate). Kept for compatibility; see the review notes.
+  } else if (alu_op <= ALU_SXTB || alu_op == ALU_MUL){
+    // add/addc/sub/subb and mul take a signed 12-bit immediate.
+    // ISA.md lists no immediate form for sxtb, but the assembler has always
+    // also accepted "sxtb rA, imm" here (op 18 with an arithmetic immediate).
+    // Kept for compatibility; see the review notes.
     encoding = encode_arithmetic_immediate(imm, success);
   } else {
     print_error();
-    fprintf(stderr, "ALU operation %d does not support immediate values\n", alu_op);
+    fprintf(stderr, "This instruction has no immediate form (ALU operation %d)\n", alu_op);
+    fprintf(stderr, "Immediates are allowed for bitwise, shift, add, addc, sub, subb, and mul\n");
     *success = false;
     return 0;
   }
@@ -477,6 +488,19 @@ static int consume_jmp(bool* success){
   int rb = consume_register();
   if (rb == -1) return encode_branch_target(COND_ALWAYS, success);
   return (OP_BRANCH_ABS_REG << OPCODE_SHIFT) | (COND_ALWAYS << RA_SHIFT) | rb;
+}
+
+// Parse "cmov<cc> rA, rB" or, when is_set, "set<cc> rA".
+static int consume_cond_move(int cond, bool is_set, bool* success){
+  int ra = expect_register(success);
+  if (ra == -1) return 0;
+  int instruction = (OP_COND_MOVE << OPCODE_SHIFT) | (cond << RA_SHIFT) |
+                    (ra << COND_MOVE_RA_SHIFT);
+  if (is_set) return instruction | (1 << COND_MOVE_SET_BIT);
+
+  int rb = expect_register(success);
+  if (rb == -1) return 0;
+  return instruction | rb;
 }
 
 // Parse "adpc rA, imm": rA = pc + 4 + imm.
@@ -708,11 +732,11 @@ enum InsnForm {
   FORM_NONE = 0,
   FORM_ALU, FORM_CMP, FORM_LUI, FORM_MEM, FORM_BRANCH, FORM_JMP, FORM_ADPC,
   FORM_TRAP, FORM_ATOMIC, FORM_TLB, FORM_CRMV, FORM_MODE, FORM_RFE, FORM_IPI,
-  FORM_EOI, FORM_MOV_HALF,
+  FORM_EOI, FORM_MOV_HALF, FORM_COND_MOVE,
 };
 
 // Mnemonic flags.
-enum { F_ABSOLUTE = 1, F_LOAD = 2, F_FADD = 4 };
+enum { F_ABSOLUTE = 1, F_LOAD = 2, F_FADD = 4, F_SET = 8 };
 
 // How to parse one mnemonic: its form, the form-specific operation number
 // (ALU op, width, branch condition, ...), and flags.
@@ -727,6 +751,7 @@ struct Mnemonic {
   [store] = {FORM_MEM, width, 0}, [load] = {FORM_MEM, width, F_LOAD}, \
   [store_abs] = {FORM_MEM, width, F_ABSOLUTE}, [load_abs] = {FORM_MEM, width, F_ABSOLUTE | F_LOAD}
 #define BRANCH(rel, abs, cond) [rel] = {FORM_BRANCH, cond, 0}, [abs] = {FORM_BRANCH, cond, F_ABSOLUTE}
+#define COND_MOVE(cmov, set, cond) [cmov] = {FORM_COND_MOVE, cond, 0}, [set] = {FORM_COND_MOVE, cond, F_SET}
 
 static const struct Mnemonic kMnemonics[KW_COUNT] = {
   ALU(KW_AND, ALU_AND), ALU(KW_NAND, ALU_NAND), ALU(KW_OR, ALU_OR), ALU(KW_NOR, ALU_NOR),
@@ -735,6 +760,9 @@ static const struct Mnemonic kMnemonics[KW_COUNT] = {
   ALU(KW_ROTL, ALU_ROTL), ALU(KW_ROTR, ALU_ROTR), ALU(KW_LSLC, ALU_LSLC), ALU(KW_LSRC, ALU_LSRC),
   ALU(KW_ADD, ALU_ADD), ALU(KW_ADDC, ALU_ADDC), ALU(KW_SUB, ALU_SUB), ALU(KW_SUBB, ALU_SUBB),
   ALU(KW_SXTB, ALU_SXTB), ALU(KW_SXTD, ALU_SXTD), ALU(KW_TNCB, ALU_TNCB), ALU(KW_TNCD, ALU_TNCD),
+  ALU(KW_MUL, ALU_MUL), ALU(KW_MULH, ALU_MULH), ALU(KW_MULHU, ALU_MULHU),
+  ALU(KW_DIV, ALU_DIV), ALU(KW_DIVU, ALU_DIVU), ALU(KW_MOD, ALU_MOD), ALU(KW_MODU, ALU_MODU),
+  ALU(KW_CLZ, ALU_CLZ), ALU(KW_CTZ, ALU_CTZ), ALU(KW_POPC, ALU_POPC),
   [KW_CMP] = {FORM_CMP, 0, 0},
   [KW_LUI] = {FORM_LUI, 0, 0},
   MEM(KW_SW, KW_LW, KW_SWA, KW_LWA, WIDTH_WORD),
@@ -750,6 +778,15 @@ static const struct Mnemonic kMnemonics[KW_COUNT] = {
   BRANCH(KW_BL, KW_BLA, COND_L), BRANCH(KW_BLE, KW_BLEA, COND_LE),
   BRANCH(KW_BA, KW_BAA, COND_A), BRANCH(KW_BAE, KW_BAEA, COND_AE),
   BRANCH(KW_BB, KW_BBA, COND_B), BRANCH(KW_BBE, KW_BBEA, COND_BE),
+  COND_MOVE(KW_CMOVZ, KW_SETZ, COND_Z), COND_MOVE(KW_CMOVNZ, KW_SETNZ, COND_NZ),
+  COND_MOVE(KW_CMOVS, KW_SETS, COND_S), COND_MOVE(KW_CMOVNS, KW_SETNS, COND_NS),
+  COND_MOVE(KW_CMOVC, KW_SETC, COND_C), COND_MOVE(KW_CMOVNC, KW_SETNC, COND_NC),
+  COND_MOVE(KW_CMOVO, KW_SETO, COND_O), COND_MOVE(KW_CMOVNO, KW_SETNO, COND_NO),
+  COND_MOVE(KW_CMOVPS, KW_SETPS, COND_PS), COND_MOVE(KW_CMOVNPS, KW_SETNPS, COND_NPS),
+  COND_MOVE(KW_CMOVG, KW_SETG, COND_G), COND_MOVE(KW_CMOVGE, KW_SETGE, COND_GE),
+  COND_MOVE(KW_CMOVL, KW_SETL, COND_L), COND_MOVE(KW_CMOVLE, KW_SETLE, COND_LE),
+  COND_MOVE(KW_CMOVA, KW_SETA, COND_A), COND_MOVE(KW_CMOVAE, KW_SETAE, COND_AE),
+  COND_MOVE(KW_CMOVB, KW_SETB, COND_B), COND_MOVE(KW_CMOVBE, KW_SETBE, COND_BE),
   [KW_JMP] = {FORM_JMP, 0, 0},
   [KW_ADPC] = {FORM_ADPC, 0, 0},
   [KW_TRAP] = {FORM_TRAP, 0, 0},
@@ -771,6 +808,7 @@ static const struct Mnemonic kMnemonics[KW_COUNT] = {
 #undef ALU
 #undef MEM
 #undef BRANCH
+#undef COND_MOVE
 
 // consumes a single instruction and converts it to binary or hex
 int consume_instruction(enum ConsumeResult* result){
@@ -803,6 +841,9 @@ int consume_instruction(enum ConsumeResult* result){
     case FORM_IPI: instruction = consume_ipi(&success); break;
     case FORM_EOI: instruction = consume_eoi(&success); break;
     case FORM_MOV_HALF: instruction = consume_mov_half(m.op, &success); break;
+    case FORM_COND_MOVE:
+      instruction = consume_cond_move(m.op, (m.flags & F_SET) != 0, &success);
+      break;
     case FORM_NONE:
       *result = NOT_FOUND;
       return 0;
