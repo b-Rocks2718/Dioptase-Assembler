@@ -356,11 +356,8 @@ static int encode_alu_operation(int alu_op, int ra, int rb, bool* success){
     encoding = encode_bitwise_immediate(imm, success);
   } else if (alu_op <= ALU_LSRC){
     encoding = encode_shift_immediate(imm, success);
-  } else if (alu_op <= ALU_SXTB || alu_op == ALU_MUL){
+  } else if (alu_op <= ALU_SUBB || alu_op == ALU_MUL){
     // add/addc/sub/subb and mul take a signed 12-bit immediate.
-    // ISA.md lists no immediate form for sxtb, but the assembler has always
-    // also accepted "sxtb rA, imm" here (op 18 with an arithmetic immediate).
-    // Kept for compatibility; see the review notes.
     encoding = encode_arithmetic_immediate(imm, success);
   } else {
     print_error();
